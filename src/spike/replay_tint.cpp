@@ -747,7 +747,16 @@ constexpr float kClothRadius = 1.0f;   // metres, horizontal, vertices' centre t
 constexpr float kClothKeep = 1.6f;
 struct ClothCopy { ID3D11Buffer* vb; ID3D11Buffer* ib; uint64_t ck; UINT stride, count, vb_bytes, ib_bytes; bool i32; core::Vec3 av, cam; };
 struct ClothSet { ClothCopy c[kClothSlots]; int n; };
-struct ClothSeen { uint64_t ck; float d; int frame; int asked; int logged; bool ours; };
+struct ClothSeen { uint64_t ck; float d; int frame; int asked; int logged; bool ours; int body_adj; };
+// Stacked on a commander, other players' capes hang within 1 m of the avatar
+// too, so being near is not enough. Our cape is drawn just before our body:
+// a cloth mesh counts only if, within the last kClothAdjFrames frames, our
+// body model's draw followed it within kClothBodyGap draws.
+constexpr int kClothAdjFrames = 30;
+constexpr long long kClothBodyGap = 8;
+uint64_t  g_cloth_last_ck = 0;
+long long g_cloth_last_draw = -1000;
+long long g_cloth_adj = 0, g_cloth_noadj = 0, g_cloth_gap_max = 0;
 ClothSet  g_cloth[kClothSets];
 int       g_cloth_cur = 0;
 ClothSeen g_cloth_seen[kClothSeen];
@@ -760,7 +769,7 @@ ClothSeen* cloth_seen(uint64_t ck, bool create) {
         if (!oldest || e.frame < oldest->frame) oldest = &e;
     }
     if (!create) return nullptr;
-    *oldest = {ck, -1.0f, g_hook_frames, -1000, 0, false};
+    *oldest = {ck, -1.0f, g_hook_frames, -1000, 0, false, -1000};
     return oldest;
 }
 
@@ -780,7 +789,12 @@ int cloth_check(ID3D11DeviceContext* ctx, UINT count, UINT start, INT base) {
         ck = mix(ck, ((uint64_t)count << 32) | start);
         ck = mix(ck, ib_off);
         ClothSeen* e = cloth_seen(ck, false);
-        if (e && g_hook_frames - e->frame < 30 && (e->ours || e->d >= 0.0f)) out = e->ours ? 1 : 0;
+        g_cloth_last_ck = ck; g_cloth_last_draw = g_draws;
+        if (e && g_hook_frames - e->frame < 30 && (e->ours || e->d >= 0.0f)) {
+            const bool adj = g_hook_frames - e->body_adj <= kClothAdjFrames;
+            out = e->ours && adj ? 1 : 0;
+            if (e->ours) { if (adj) ++g_cloth_adj; else ++g_cloth_noadj; }
+        }
         ClothSet& set = g_cloth[g_cloth_cur];
         if (set.n < kClothSlots && (!e || g_hook_frames - e->asked >= kClothEvery)) {
             ClothCopy& c = set.c[set.n];
@@ -1023,6 +1037,7 @@ void __fastcall hk_grt(uint32_t model, uint32_t group, void* stream, float* out)
     InterlockedDecrement(&g_grt_inflight);
 }
 
+uint32_t g_grt_last_model = 0xffffffffu;   // model of the last draw noted
 bool g_use_model = true;   // probe 4e: the model lock decides what it can
 long long g_gs_by_model = 0, g_gs_vetoed = 0, g_gs_rigid = 0, g_gs_rigid_match = 0, g_gs_rigid_ours = 0;
 bool in_lock_set(uint32_t model) {
@@ -1081,6 +1096,7 @@ int grt_note_draw(ID3D11DeviceContext* ctx, bool mine, float d, uint64_t mk, UIN
         pal_d = root_dist(r);
     }
     g.bd = pal_d;
+    g_grt_last_model = g.matched ? g.model : 0xffffffffu;
     if (g_n_gd < kGrtDraws) g_gd[g_n_gd++] = g;
     if (!g_use_model || g_lk_n == 0 || !g.matched) return 0;
     if (g.lock) return 1;
@@ -1280,6 +1296,9 @@ void grt_update_lock() {
         if (!gt.in && (by_vote || (gt.att && gt.close >= 2) ||
                        (gt.follows && !gt.big && !others && gt.close >= kAdmitFast))) {
             gt.in = true; ++g_gt_admits;
+            log_line("# 4e admitted: model %u by %s (big %d, votes %d, close %d, follows %d, others %d)",
+                     gt.model, by_vote ? "votes" : gt.att ? "root" : "standing close", gt.big ? 1 : 0,
+                     gt.voted, gt.close, gt.follows ? 1 : 0, others ? 1 : 0);
             if (by_vote) ++g_gt_by_vote;
             else if (gt.att) ++g_gt_by_root;
         }
@@ -1651,6 +1670,15 @@ void after_draw(ID3D11DeviceContext* ctx, bool instanced, UINT count,
             // learned (a swapped weapon, a cape in a crowd); one whose model
             // sits away from our body is not, whatever the cylinder said.
             const int v = grt_note_draw(ctx, accept, grt_d, mk, count, grt_skin);
+            // Our body's draw: the cloth mesh drawn just before it is our cape.
+            if (v > 0 && g_grt_last_model == g_lk_model && g_cloth_last_ck) {
+                const long long gap = (long long)g_draws - g_cloth_last_draw;
+                if (gap >= 0 && gap <= kClothBodyGap) {
+                    cloth_seen(g_cloth_last_ck, true)->body_adj = g_hook_frames;
+                    if (gap > g_cloth_gap_max) g_cloth_gap_max = gap;
+                }
+                g_cloth_last_ck = 0;
+            }
             if (v > 0 && !accept) { accept = true; sure = true; }
             else if (v > 0) sure = true;
             else if (v < 0 && accept) accept = false;
@@ -2463,6 +2491,9 @@ void set_frame(const core::Vec3& avatar, const core::CameraState& cam,
         if (++tick >= 300) { tick = 0;
             log_line("# 3r state: known %d, waiting %d, others %d, seen-before near %d, foreign %d, dropped %d, mounted %d, map %u, other-context draws %d, vtables %d, hook slots lost %d, inline %d, held %d, empty %d, no-link %d, near by world %d / by camera %d | %s",
                      g_n_lock, g_n_pend, g_ring, g_foreign_near, g_foreign.n, g_demoted, (int)g_mounted, g_map_id, g_other_draws, g_n_vt, g_rehooked, (int)g_inline, g_held_frames, g_empty_frames, g_skipped_frames, g_world_rel, g_cam_rel, g_summary);
+            log_line("# cloth: near and after our body %lld, near but not after it (refused) %lld, widest gap %lld draws",
+                     g_cloth_adj, g_cloth_noadj, g_cloth_gap_max);
+            g_cloth_adj = 0; g_cloth_noadj = 0; g_cloth_gap_max = 0;
             g_world_rel = 0; g_cam_rel = 0;
             g_other_draws = 0; g_held_frames = 0; g_empty_frames = 0; g_skipped_frames = 0; }
     }
@@ -2479,6 +2510,7 @@ void set_frame(const core::Vec3& avatar, const core::CameraState& cam,
     InterlockedIncrement(&g_present_seq);
     if (g_detail_armed) { g_detail_armed = false; g_detail = true; g_detail_rows = 0; ++g_detail_no; }
     g_draws = 0; g_replayed = 0; g_skipped_blend = 0; g_masked = 0;
+    g_cloth_last_ck = 0;
     if (g_ready && g_outline && g_samp_age < 0 && ++g_frame_no % kSampleEvery == 0) {
         g_sampling = true; g_n_samp = 0; g_count_cleared = false;
     }
