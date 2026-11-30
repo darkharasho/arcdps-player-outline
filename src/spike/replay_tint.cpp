@@ -747,16 +747,34 @@ constexpr float kClothRadius = 1.0f;   // metres, horizontal, vertices' centre t
 constexpr float kClothKeep = 1.6f;
 struct ClothCopy { ID3D11Buffer* vb; ID3D11Buffer* ib; uint64_t ck; UINT stride, count, vb_bytes, ib_bytes; bool i32; core::Vec3 av, cam; };
 struct ClothSet { ClothCopy c[kClothSlots]; int n; };
-struct ClothSeen { uint64_t ck; float d; int frame; int asked; int logged; bool ours; int body_adj; };
+// owner: what the game said about the vertices last read back (probe 4o):
+// 1 our model's cloth, 0 someone else's, -1 not known (no hook, or no match).
+struct ClothSeen { uint64_t ck; float d; int frame; int asked; int logged; bool ours; int body_adj; int owner; };
+// Probe 4o: the game names each cloth's owning model as it writes the vertices.
+// Returns 1/0/-1 as ClothSeen::owner for the first bytes of a read-back copy.
+int cloth_owner(const uint8_t* v, UINT bytes);
+bool g_co_on = false;   // both cloth hooks are in
+long long g_co_ours = 0, g_co_other = 0, g_co_miss = 0, g_co_flips = 0, g_co_by_owner = 0, g_co_refused = 0,
+          g_co_undecided = 0;
+// Draws outlined (each proven by the game's model id or cloth owner), and draws only the mesh
+// learning would have outlined (not drawn).
+long long g_proven = 0, g_guess_only = 0;
 // Stacked on a commander, other players' capes hang within 1 m of the avatar
 // too, so being near is not enough. Our cape is drawn just before our body:
 // a cloth mesh counts only if, within the last kClothAdjFrames frames, our
 // body model's draw followed it within kClothBodyGap draws.
+// Other dynamic draws can come between the cape and the body, so every cloth
+// draw of the last few is credited, not only the newest. With nobody else's
+// gear near (g_quiet frames in a row) the check is skipped: being near is then
+// enough, as it was before.
 constexpr int kClothAdjFrames = 30;
-constexpr long long kClothBodyGap = 8;
-uint64_t  g_cloth_last_ck = 0;
-long long g_cloth_last_draw = -1000;
-long long g_cloth_adj = 0, g_cloth_noadj = 0, g_cloth_gap_max = 0;
+constexpr long long kClothBodyGap = 16;
+constexpr int kClothRecent = 6, kClothQuiet = 30;
+struct ClothRecent { uint64_t ck; long long draw; };
+ClothRecent g_cloth_recent[kClothRecent];
+int       g_cloth_n_recent = 0;
+long long g_body_last_draw = -1000;
+long long g_cloth_adj = 0, g_cloth_noadj = 0, g_cloth_alone = 0, g_cloth_body_before = 0, g_cloth_gap_max = 0;
 ClothSet  g_cloth[kClothSets];
 int       g_cloth_cur = 0;
 ClothSeen g_cloth_seen[kClothSeen];
@@ -769,7 +787,7 @@ ClothSeen* cloth_seen(uint64_t ck, bool create) {
         if (!oldest || e.frame < oldest->frame) oldest = &e;
     }
     if (!create) return nullptr;
-    *oldest = {ck, -1.0f, g_hook_frames, -1000, 0, false, -1000};
+    *oldest = {ck, -1.0f, g_hook_frames, -1000, 0, false, -1000, -1};
     return oldest;
 }
 
@@ -789,14 +807,33 @@ int cloth_check(ID3D11DeviceContext* ctx, UINT count, UINT start, INT base) {
         ck = mix(ck, ((uint64_t)count << 32) | start);
         ck = mix(ck, ib_off);
         ClothSeen* e = cloth_seen(ck, false);
-        g_cloth_last_ck = ck; g_cloth_last_draw = g_draws;
-        if (e && g_hook_frames - e->frame < 30 && (e->ours || e->d >= 0.0f)) {
-            const bool adj = g_hook_frames - e->body_adj <= kClothAdjFrames;
-            out = e->ours && adj ? 1 : 0;
-            if (e->ours) { if (adj) ++g_cloth_adj; else ++g_cloth_noadj; }
+        // Remember it for the body draw that should follow; when full, drop the oldest.
+        if (g_cloth_n_recent == kClothRecent) {
+            for (int i = 1; i < kClothRecent; ++i) g_cloth_recent[i - 1] = g_cloth_recent[i];
+            --g_cloth_n_recent;
         }
+        g_cloth_recent[g_cloth_n_recent++] = {ck, (long long)g_draws};
+        if (e && g_hook_frames - e->frame < 30 && (e->owner >= 0 || e->ours || e->d >= 0.0f)) {
+            if (e->owner >= 0) {
+                // The game said whose cloth this is: no guessing.
+                out = e->owner;
+                if (out) ++g_co_by_owner; else ++g_co_refused;
+            } else {
+                // No word from the game: not drawn. Where a cape hangs and when it is drawn
+                // cannot tell ours from the commander's we stand in.
+                out = 0;
+                ++g_co_undecided;
+            }
+        }
+        // A mesh key can pass to another character's cloth when the game's
+        // buffers shift (someone comes into view), so what may be ours is read
+        // back every other frame and keeps the last two slots; meshes known to
+        // be someone else's wait kClothEvery frames.
+        const bool maybe_ours = e && (e->owner == 1 || (e->owner < 0 && e->ours));
+        const int wait = !g_co_on ? kClothEvery : (e && e->owner == 0) ? kClothEvery : 2;
+        const int slots = maybe_ours ? kClothSlots : kClothSlots - 2;
         ClothSet& set = g_cloth[g_cloth_cur];
-        if (set.n < kClothSlots && (!e || g_hook_frames - e->asked >= kClothEvery)) {
+        if (set.n < slots && (!e || g_hook_frames - e->asked >= wait)) {
             ClothCopy& c = set.c[set.n];
             D3D11_BUFFER_DESC sd{};
             sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -853,8 +890,15 @@ void cloth_frame(ID3D11DeviceContext* ctx) {
             if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) continue;
             sum[0] += p[0]; sum[1] += p[1]; sum[2] += p[2]; ++n;
         }
+        const int owner = g_co_on ? cloth_owner(vp, c.vb_bytes) : -1;
         ctx->Unmap(c.ib, 0);
         ctx->Unmap(c.vb, 0);
+        if (g_co_on) {
+            ClothSeen* e = cloth_seen(c.ck, true);
+            if (owner == 1) ++g_co_ours; else if (owner == 0) ++g_co_other; else ++g_co_miss;
+            if (owner >= 0 && e->owner >= 0 && owner != e->owner) ++g_co_flips;
+            e->owner = owner; e->frame = g_hook_frames;
+        }
         float best = -1.0f;
         if (n > 0) {
             const float cx = (float)(sum[0] / n), cy = (float)(sum[1] / n), cz = (float)(sum[2] / n);
@@ -897,7 +941,7 @@ struct GrtModel { uint32_t model, seq; int calls, prev_calls; uint64_t gmask, pr
 // a quarter of them by then (rigid weapon draws, which only the model can
 // claim, dropped out of the outline in 2 of 9 sampled frames).
 constexpr int kGrtTable = 65536, kGrtWays = 4, kGrtDraws = 1024, kGrtEvery = 300;
-constexpr int kGrtModels = 4096, kGrtSet = 16;
+constexpr int kGrtModels = 4096, kGrtSet = 48;
 constexpr int kGrtH2 = 28;   // floats in the strong hash: bone 0 (16) + bone 1's three rows
 GrtEntry g_grt[kGrtTable];    // keyed by bone 0
 GrtEntry g_grt2[kGrtTable];   // keyed by bones 0 and 1
@@ -1156,6 +1200,106 @@ int grm_groups(const GrtModel& m) {
 // within 1.5 m of both ends of a 3.2 m walk. Comparing root offsets did not
 // work: in some animations our cape's root stays put while the body's moves
 // ~1 m, and the cape was taken for something standing still.
+
+// The game's own record of our character (docs/re/2026-11-29-own-character-model-recon.md).
+// Nothing here guesses by position: the body is the GrModel of the avatar the client controls,
+// and the gear is the models the engine links under it. Every object on the way is checked by
+// the code its vtable points at, so a patch that moves a field fails the check and nothing is
+// outlined, instead of someone else.
+//   avatar = *(AvContext + field)    (both decoded from code by own_find)
+//   acm    = *(avatar + 0x820)       AvCharModel: vtable slot 0x1c0 is `mov rax,[rcx+0x40]; ret`
+//   model  = *(acm + 0x40)           engine Model: vtable slot 0x668 is `mov rax,[rcx+0x200]; ret`
+//   gr     = *(model + 0x200)        GrModel: type byte at +0x14 is 9
+//   body   = *(u32*)(gr + 0x10)      the id GrTrans and the cloth draws carry
+enum OwnState { kOwnOff, kOwnLocked, kOwnNoChar, kOwnChanged, kOwnNotHere };
+bool g_own_on = false;            // own_find decoded the roots
+uintptr_t g_own_ctx = 0; uint32_t g_own_field = 0;
+int g_own_state = kOwnOff; const char* g_own_why = "";
+uint32_t g_own_gear[32]; int g_own_ngear = 0;
+long long g_own_us = 0;           // last read's microseconds
+
+bool own_copy(uintptr_t a, void* out, size_t n) {
+    if (a < 0x10000) return false;
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), (const void*)a, out, n, &got) && got == n;
+}
+uintptr_t own_ptr(uintptr_t a) { uint64_t v = 0; return own_copy(a, &v, 8) && v >= 0x10000 ? (uintptr_t)v : 0; }
+bool own_starts(uintptr_t a, const uint8_t* want, size_t n) {
+    uint8_t b[16]; return n <= sizeof(b) && own_copy(a, b, n) && std::memcmp(b, want, n) == 0;
+}
+bool own_vcheck(uintptr_t obj, size_t slot, const uint8_t* code, size_t n) {
+    const uintptr_t vt = own_ptr(obj); const uintptr_t f = vt ? own_ptr(vt + slot) : 0;
+    return f && own_starts(f, code, n);
+}
+const uint8_t kGetInstance[] = {0x48, 0x8B, 0x41, 0x40, 0xC3};
+const uint8_t kGetGr[] = {0x48, 0x8B, 0x81, 0x00, 0x02, 0x00, 0x00, 0xC3};
+// The GrModel id of an engine Model, or 0xffffffff.
+uint32_t own_model_id(uintptr_t model) {
+    if (!own_vcheck(model, 0x668, kGetGr, sizeof(kGetGr))) return 0xffffffffu;
+    const uintptr_t gr = own_ptr(model + 0x200);
+    uint8_t type = 0; uint32_t id = 0;
+    if (!gr || !own_copy(gr + 0x14, &type, 1) || type != 9 || !own_copy(gr + 0x10, &id, 4) || !id) return 0xffffffffu;
+    return id;
+}
+// The engine's own child walk (Model.cpp, assert `childModel->m_flags & MODEL_FLAG_LINKED &&
+// childModel->m_model`): links = M+0x1a0; nodes from links+0x18 (bit 0 tags the end), each with
+// node+0x2c entries of 0x80 bytes at node+0x20 whose first word is the child Model; the next node
+// at node + (i32)links+0x8 + 8.
+void own_walk(uintptr_t model, uint32_t body, int depth) {
+    if (depth >= 4) return;
+    const uintptr_t links = own_ptr(model + 0x1a0);
+    int32_t step = 0; uint64_t node = 1;
+    if (!links || !own_copy(links + 0x8, &step, 4) || !own_copy(links + 0x18, &node, 8)) return;
+    for (int k = 0; k < 16 && !(node & 1) && node >= 0x10000; ++k) {
+        const uintptr_t arr = own_ptr((uintptr_t)node + 0x20); uint32_t n = 0;
+        if (!arr || !own_copy((uintptr_t)node + 0x2c, &n, 4)) return;
+        for (uint32_t e = 0; e < n && e < 64; ++e) {
+            const uintptr_t child = own_ptr(arr + e * 0x80); uint64_t flags = 0;
+            if (!child || child == model || !own_copy(child + 0x90, &flags, 8) || !(flags & (1ull << 34))) continue;
+            const uint32_t id = own_model_id(child);
+            bool dup = id == body;
+            for (int g = 0; g < g_own_ngear && !dup; ++g) dup = g_own_gear[g] == id;
+            if (id != 0xffffffffu && !dup && g_own_ngear < 32) g_own_gear[g_own_ngear++] = id;
+            own_walk(child, body, depth + 1);
+        }
+        if (!own_copy((uintptr_t)node + step + 8, &node, 8)) return;
+    }
+}
+// This frame's read: the body id, or 0xffffffff with g_own_state saying why.
+uint32_t own_read() {
+    LARGE_INTEGER t0, t1, fq; QueryPerformanceCounter(&t0);
+    g_own_ngear = 0;
+    uint32_t body = 0xffffffffu;
+    const uintptr_t avatar = own_ptr(g_own_ctx + g_own_field);
+    const uintptr_t acm = avatar ? own_ptr(avatar + 0x820) : 0;
+    if (!avatar) { g_own_state = kOwnNoChar; g_own_why = "no character"; }
+    else if (!acm || !own_vcheck(acm, 0x1c0, kGetInstance, sizeof(kGetInstance))) { g_own_state = kOwnChanged; g_own_why = "avatar model"; }
+    else if (const uintptr_t model = own_ptr(acm + 0x40); !model) { g_own_state = kOwnNoChar; g_own_why = "model not built"; }
+    else if ((body = own_model_id(model)) == 0xffffffffu) { g_own_state = kOwnChanged; g_own_why = "body model"; }
+    else { g_own_state = kOwnLocked; own_walk(model, body, 0); }
+    QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
+    g_own_us = (t1.QuadPart - t0.QuadPart) * 1000000 / fq.QuadPart;
+    return body;
+}
+
+const char* lk_set_str() {
+    static char o[kGrtSet * 11 + 1];
+    int n = 0; o[0] = 0;
+    for (int i = 0; i < g_lk_n && n < (int)sizeof(o) - 12; ++i)
+        n += std::snprintf(o + n, sizeof(o) - n, i ? " %u" : "%u", g_lk_set[i]);
+    return o;
+}
+const char* own_state_str() {
+    static char o[160];
+    switch (g_own_state) {
+    case kOwnLocked: return "locked on the character the game says you control";
+    case kOwnNoChar: return "the game names no character yet";
+    case kOwnNotHere: return "the named body is not set up at your position";
+    case kOwnChanged: std::snprintf(o, sizeof(o), "the game's record failed its check (%s); outlining nothing", g_own_why); return o;
+    default: return "waiting";
+    }
+}
+
 void gt_follow_check(GearTrack& gt) {
     constexpr float kFollowMove = 3.2f * 39.3701f;
     const float bx = g_lk_root[0] - gt.body0[0], by = g_lk_root[1] - gt.body0[1];
@@ -1187,50 +1331,39 @@ void grt_update_lock() {
         if (best < 0 || vn[k] > vn[best]) { if (best >= 0) second = vn[best]; best = k; }
         else if (vn[k] > second) second = vn[k];
     }
-    const uint32_t cand = best >= 0 && vn[best] >= kMinVotes && vn[best] >= 2 * second ? vm[best] : 0xffffffffu;
     g_lk_votes = best >= 0 ? vn[best] : 0; g_lk_votes2 = second;
 
-    bool body_seen = false, cand_near = false; float body_root[3] = {};
-    float cand_d = -1.0f;
-    AcquireSRWLockShared(&g_grt_lock);
-    if (g_lk_model != 0xffffffffu)
-        if (const GrtModel* m = grm_find(g_lk_model, false, now))
-            if (m->seq + 2 >= now) { body_seen = true; std::memcpy(body_root, m->root, sizeof(body_root)); }
-    if (cand != 0xffffffffu)
-        if (const GrtModel* m = grm_find(cand, false, now))
-            if (m->seq + 2 >= now) { cand_d = root_dist(m->root); cand_near = cand_d >= 0.0f && cand_d <= kAcquire; }
-    ReleaseSRWLockShared(&g_grt_lock);
-    g_lk_near = cand_d;
-
-    if (g_lk_model != 0xffffffffu) {
-        const float d = body_seen ? root_dist(body_root) : -1.0f;
-        if (body_seen && d >= 0.0f && d <= kKeep) {
-            g_lk_lost = 0; g_lk_dist = d;
-            std::memcpy(g_lk_root, body_root, sizeof(g_lk_root));
-        } else if (++g_lk_lost > kLost) {
-            log_line("# 4d lock dropped: model %u (%s, last %.2f m)", g_lk_model,
-                     body_seen ? "too far" : "no longer set up", g_lk_dist);
-            g_lk_model = 0xffffffffu; g_lk_cand = 0xffffffffu; g_lk_stable = 0; ++g_lk_drops;
+    if (g_own_on) {
+        // The game names the body; the vote counts above are only logged.
+        const uint32_t body = own_read();
+        if (body != g_lk_model) {
+            if (body != 0xffffffffu) log_line("# own: the game names body model %u (was %d), %d linked", body, (int)g_lk_model, g_own_ngear);
             g_n_gt = 0;
         }
-        if (cand_near && cand != g_lk_model) ++g_lk_disagree;
+        g_lk_model = body;
+        g_lk_n = 0; g_lk_bodies = 0;
+        if (body == 0xffffffffu) return;
+        float r[3]; bool seen = false;
+        AcquireSRWLockShared(&g_grt_lock);
+        if (const GrtModel* m = grm_find(body, false, now))
+            if (m->seq + 2 >= now) { seen = true; std::memcpy(r, m->root, sizeof(r)); }
+        ReleaseSRWLockShared(&g_grt_lock);
+        const float d = seen ? root_dist(r) : -1.0f;
+        if (!seen || d < 0.0f || d > kKeep) { g_own_state = kOwnNotHere; g_lk_lost = 1; return; }
+        g_lk_lost = 0; g_lk_dist = d;
+        std::memcpy(g_lk_root, r, sizeof(g_lk_root));
+        n_v = 0;   // nothing joins by votes
+        goto build_set;
     }
-    if (g_lk_model == 0xffffffffu) {
-        if (cand_near) {
-            if (cand == g_lk_cand) ++g_lk_stable; else { g_lk_cand = cand; g_lk_stable = 1; }
-            if (g_lk_stable >= kStable) {
-                g_lk_model = g_lk_cand; g_lk_lost = 0; g_lk_dist = cand_d; ++g_lk_relocks;
-                log_line("# 4d locked: model %u at %.2f m (%d votes, runner-up %d)", g_lk_model, cand_d,
-                         g_lk_votes, g_lk_votes2);
-            }
-        } else {
-            g_lk_stable = 0;
-        }
-    }
-
-    g_lk_n = 0; g_lk_bodies = 0;
-    if (g_lk_model == 0xffffffffu || g_lk_lost) return;
+    // Without the game's record nothing is outlined: the votes alone picked someone else's body
+    // often enough in a crowd.
+    g_lk_model = 0xffffffffu; g_lk_n = 0; g_lk_bodies = 0; g_n_gt = 0;
+    g_own_state = kOwnChanged; g_own_why = "not found on this build";
+    return;
+build_set:
     g_lk_set[g_lk_n++] = g_lk_model;
+    if (g_own_on)
+        for (int g = 0; g < g_own_ngear && g_lk_n < kGrtSet; ++g) g_lk_set[g_lk_n++] = g_own_gear[g];
     for (int t = 0; t < g_n_gt; ++t) ++g_gt[t].away;   // cleared below for those still near
     AcquireSRWLockShared(&g_grt_lock);
     for (const GrtModel& m : g_grm) {
@@ -1292,9 +1425,10 @@ void grt_update_lock() {
             for (int k = 0; k < n_v; ++k)
                 if (vm[k] == gt.model) { ++gt.voted; break; }
         // Body-sized models (our 11-group back item) only join by votes.
-        const bool by_vote = gt.voted >= kAdmitVotes && gt.follows;
-        if (!gt.in && (by_vote || (gt.att && gt.close >= 2) ||
-                       (gt.follows && !gt.big && !others && gt.close >= kAdmitFast))) {
+        const bool by_vote = !g_own_on && gt.voted >= kAdmitVotes && gt.follows;
+        // (Joining by standing close went: in a moving zerg other players' weapons stand close
+        // and come along too.)
+        if (!gt.in && (by_vote || (gt.att && gt.close >= 2))) {
             gt.in = true; ++g_gt_admits;
             log_line("# 4e admitted: model %u by %s (big %d, votes %d, close %d, follows %d, others %d)",
                      gt.model, by_vote ? "votes" : gt.att ? "root" : "standing close", gt.big ? 1 : 0,
@@ -1302,7 +1436,9 @@ void grt_update_lock() {
             if (by_vote) ++g_gt_by_vote;
             else if (gt.att) ++g_gt_by_root;
         }
-        if (gt.in && g_lk_n < kGrtSet) g_lk_set[g_lk_n++] = gt.model;
+        bool listed = false;
+        for (int k = 0; k < g_lk_n && !listed; ++k) listed = g_lk_set[k] == gt.model;
+        if (gt.in && !listed && g_lk_n < kGrtSet) g_lk_set[g_lk_n++] = gt.model;
         g_gt[w++] = gt;
     }
     g_n_gt = w;
@@ -1442,6 +1578,212 @@ void unhook_grtrans() {
     g_grt_target = nullptr;
 }
 
+// --- probe 4o: who owns each cloth (docs/re/2026-11-27-cloth-ownership-recon.md) ---
+// The game draws cloth (GrDyn) through one BgfxBuffer function, ProcessDynDraw
+// (ctx, record, state, out); the record names the owning GrModel at +0x8. It
+// calls a helper (vertex count, vertex memory, ...) that has the cloth copy its
+// CPU vertices into that memory, which bgfx then uploads unchanged. So: the
+// first hook notes the record's model for this thread, the second fingerprints
+// the first kCoBytes of the vertices just written, and the readback of a cloth
+// draw looks its own first bytes up. World-space positions change every frame
+// and differ between characters, so a match is exact.
+constexpr int kCoSlots = 8192, kCoBytes = 32;
+struct CoEntry { uint64_t h; uint32_t model; uint32_t seq; };
+CoEntry g_co[kCoSlots];
+SRWLOCK g_co_lock = SRWLOCK_INIT;
+DWORD g_co_tls = TLS_OUT_OF_INDEXES;
+using PddFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+using CoFillFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                              uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+PddFn g_pdd_orig = nullptr; CoFillFn g_cofill_orig = nullptr;
+void *g_pdd_target = nullptr, *g_cofill_target = nullptr;
+volatile LONG g_co_inflight = 0, g_co_fills = 0, g_co_fills_model = 0;
+
+uint64_t co_hash(const uint8_t* p) {
+    uint64_t h = 1469598103934665603ULL;
+    for (int i = 0; i < kCoBytes; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h ? h : 1;
+}
+
+uint64_t hk_pdd(uint64_t ctx, uint64_t rec, uint64_t state, uint64_t out, uint64_t a5, uint64_t a6) {
+    InterlockedIncrement(&g_co_inflight);
+    void* prev = TlsGetValue(g_co_tls);
+    const uint32_t model = rec ? *reinterpret_cast<const uint32_t*>(rec + 8) : 0xffffffffu;
+    // Stored as model + 1 so that "no model" is null.
+    TlsSetValue(g_co_tls, model == 0xffffffffu ? nullptr : reinterpret_cast<void*>((uintptr_t)model + 1));
+    const uint64_t r = g_pdd_orig(ctx, rec, state, out, a5, a6);
+    TlsSetValue(g_co_tls, prev);
+    InterlockedDecrement(&g_co_inflight);
+    return r;
+}
+
+uint64_t hk_cofill(uint64_t n_verts, uint64_t vtx, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7,
+                   uint64_t a8, uint64_t a9, uint64_t a10, uint64_t a11, uint64_t a12, uint64_t a13, uint64_t a14) {
+    InterlockedIncrement(&g_co_inflight);
+    const uint64_t r = g_cofill_orig(n_verts, vtx, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+    InterlockedIncrement(&g_co_fills);
+    const uintptr_t m = reinterpret_cast<uintptr_t>(TlsGetValue(g_co_tls));
+    // At least 4 vertices of 12+ bytes, so kCoBytes are all ours to read.
+    if (m && vtx && (uint32_t)n_verts >= 4) {
+        InterlockedIncrement(&g_co_fills_model);
+        CoEntry e{co_hash(reinterpret_cast<const uint8_t*>(vtx)), (uint32_t)(m - 1), (uint32_t)g_present_seq};
+        AcquireSRWLockExclusive(&g_co_lock);
+        // 4-way: replace the same hash or the oldest of the four.
+        CoEntry* slot = nullptr;
+        for (int w = 0; w < 4; ++w) {
+            CoEntry& c = g_co[(e.h + w) & (kCoSlots - 1)];
+            if (c.h == e.h) { slot = &c; break; }
+            if (!slot || (int32_t)(c.seq - slot->seq) < 0) slot = &c;
+        }
+        *slot = e;
+        ReleaseSRWLockExclusive(&g_co_lock);
+    }
+    InterlockedDecrement(&g_co_inflight);
+    return r;
+}
+
+int cloth_owner(const uint8_t* v, UINT bytes) {
+    if (bytes < (UINT)kCoBytes) return -1;
+    const uint64_t h = co_hash(v);
+    uint32_t model = 0xffffffffu;
+    AcquireSRWLockShared(&g_co_lock);
+    for (int w = 0; w < 4; ++w) {
+        const CoEntry& c = g_co[(h + w) & (kCoSlots - 1)];
+        if (c.h == h) { model = c.model; break; }
+    }
+    ReleaseSRWLockShared(&g_co_lock);
+    if (model == 0xffffffffu) return -1;
+    return model == g_lk_model || in_lock_set(model) ? 1 : 0;
+}
+
+// Finds ProcessDynDraw (the function calling the one that asserts
+// `size == tvb->size`) and, inside it, the fill helper (a call whose target
+// looks up a GrDyn and a material: `mov ecx,2; ... call X` and `mov ecx,3; ... call X`).
+void hook_cloth_owner() {
+    if (!g_grt_target) { log_line("# 4o: no GrTrans hook, so no model lock; cloth owner hooks skipped"); return; }
+    Sec text, rdata;
+    exe_sections(&text, &rdata);
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+    const uint8_t* str[2];
+    if (find_strings(rdata, "size == tvb->size", false, str, 2) != 1) { log_line("# 4o: anchor string missing; no hook"); return; }
+    const uint8_t* site = nullptr;
+    for (size_t i = 0; i + 7 <= text.n && !site; ++i) {
+        const uint8_t* q = text.p + i;
+        if (q[0] == 0x48 && q[1] == 0x8D && (q[2] & 0xC7) == 0x05 && rip_target(q, 7) == str[0]) site = q;
+    }
+    const uint8_t* size_fn = site ? function_start(site) : nullptr;
+    if (!size_fn) { log_line("# 4o: assert site not found; no hook"); return; }
+    // The helper test, on one call target.
+    auto is_helper = [&](const uint8_t* t) {
+        if (function_start(t) != t) return false;
+        const uint8_t* x[2] = {nullptr, nullptr};
+        for (int k = 0; k < 2; ++k) {
+            for (int i = 0; i + 5 <= 0x60 && !x[k]; ++i) {
+                const uint8_t* q = t + i;
+                if (q[0] != 0xB9 || q[1] != 2 + k || q[2] || q[3] || q[4]) continue;
+                for (int j = 5; j < 20 && !x[k]; ++j)
+                    if (q[j] == 0xE8) x[k] = rip_target(q + j, 5);
+            }
+        }
+        return x[0] && x[0] == x[1];
+    };
+    const uint8_t *pdd = nullptr, *fill = nullptr;
+    int n_pdd = 0, n_fill = 0;
+    for (size_t i = 0; i + 5 <= text.n; ++i) {
+        const uint8_t* q = text.p + i;
+        if (q[0] != 0xE8 || rip_target(q, 5) != size_fn) continue;
+        const uint8_t* f = function_start(q);
+        if (!f || f == pdd) continue;
+        DWORD64 image = 0;
+        PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry((DWORD64)f, &image, nullptr);
+        const uint8_t* end = rf ? reinterpret_cast<const uint8_t*>(image + rf->EndAddress) : f;
+        const uint8_t* h = nullptr; int nh = 0;
+        for (const uint8_t* c = f; c + 5 <= end; ++c) {
+            if (c[0] != 0xE8) continue;
+            const uint8_t* t = rip_target(c, 5);
+            if (t < text.p || t >= text.p + text.n || t == h || !is_helper(t)) continue;
+            h = t; ++nh;
+        }
+        if (nh == 1) { pdd = f; fill = h; ++n_pdd; }
+        n_fill += nh;
+    }
+    log_line("# 4o: ProcessDynDraw rva %llx, fill helper rva %llx (%d / %d found); build 2026-11-24 had b9bd60 / ba8970",
+             (unsigned long long)(pdd ? pdd - base : 0), (unsigned long long)(fill ? fill - base : 0), n_pdd, n_fill);
+    if (n_pdd != 1 || n_fill != 1) { log_line("# 4o: not exactly one of each; no hook"); return; }
+    g_co_tls = TlsAlloc();
+    if (g_co_tls == TLS_OUT_OF_INDEXES) { log_line("# 4o: no TLS slot; no hook"); return; }
+    MH_STATUS st = MH_CreateHook((void*)pdd, (void*)&hk_pdd, (void**)&g_pdd_orig);
+    MH_STATUS st2 = st == MH_OK ? MH_CreateHook((void*)fill, (void*)&hk_cofill, (void**)&g_cofill_orig) : st;
+    if (st == MH_OK && st2 == MH_OK) {
+        // The helper first, so a fill never sees a stale model.
+        st2 = MH_EnableHook((void*)fill);
+        st = st2 == MH_OK ? MH_EnableHook((void*)pdd) : st2;
+    }
+    if (st == MH_OK && st2 == MH_OK) {
+        g_pdd_target = (void*)pdd; g_cofill_target = (void*)fill; g_co_on = true;
+    } else {
+        MH_RemoveHook((void*)pdd); MH_RemoveHook((void*)fill);
+    }
+    log_line("# 4o: cloth owner hooks %s (%s / %s)", g_co_on ? "on" : "FAILED", MH_StatusToString(st), MH_StatusToString(st2));
+}
+
+
+// Finds where the own-character chain starts: the AvTest.cpp commands asserting `avCharacter`
+// do `call getter; mov rcx,rax; call reader`. The getter is `lea rax,[rip+X]; ret` (X is
+// AvContext); the reader's fallback is `mov rax,[rbx+B]; add rsp,0x20; pop rbx; ret` (B is the
+// controlled avatar's field). Every function that does this must give the same answer.
+void own_find() {
+    Sec text, rdata;
+    exe_sections(&text, &rdata);
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+    const uint8_t* str[4];
+    const int ns = find_strings(rdata, "avCharacter", false, str, 4);
+    static const uint8_t kReader[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0x89};
+    static const uint8_t kTail[] = {0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3};
+    uintptr_t ctx = 0; uint32_t field = 0; int hits = 0; bool clash = false;
+    for (size_t i = 0; i + 7 <= text.n; ++i) {
+        const uint8_t* q = text.p + i;
+        if (q[0] != 0x48 || q[1] != 0x8D || (q[2] & 0xC7) != 0x05) continue;
+        const uint8_t* t = rip_target(q, 7);
+        bool is_str = false;
+        for (int k = 0; k < ns && !is_str; ++k) is_str = t == str[k];
+        if (!is_str) continue;
+        const uint8_t* f = function_start(q);
+        if (!f) continue;
+        for (int j = 0; j + 13 <= 0x180; ++j) {
+            const uint8_t* c = f + j;
+            if (c[0] != 0xE8 || c[5] != 0x48 || c[6] != 0x8B || c[7] != 0xC8 || c[8] != 0xE8) continue;
+            const uint8_t* g = rip_target(c, 5);
+            const uint8_t* r = rip_target(c + 8, 5);
+            if (g < text.p || g + 8 > text.p + text.n || r < text.p || r + 0x60 > text.p + text.n) continue;
+            if (g[0] != 0x48 || g[1] != 0x8D || g[2] != 0x05 || g[7] != 0xC3) continue;
+            if (std::memcmp(r, kReader, sizeof(kReader)) != 0) continue;
+            int nf = 0; uint32_t fld = 0;
+            for (int k = 0; k + 13 <= 0x60; ++k)
+                if (r[k] == 0x48 && r[k + 1] == 0x8B && r[k + 2] == 0x83 && std::memcmp(r + k + 7, kTail, sizeof(kTail)) == 0) {
+                    std::memcpy(&fld, r + k + 3, 4); ++nf;
+                }
+            if (nf != 1) continue;
+            const uintptr_t cx = (uintptr_t)rip_target(g, 7);
+            if (hits && (cx != ctx || fld != field)) clash = true;
+            ctx = cx; field = fld; ++hits;
+        }
+    }
+    log_line("# own: AvContext rva %llx, controlled avatar at +%x (%d calls found, strings %d%s); build 2026-11-24 had 25c3680 / 4b0",
+             (unsigned long long)(ctx ? ctx - (uintptr_t)base : 0), field, hits, ns, clash ? ", they DISAGREE" : "");
+    if (!hits || clash) { log_line("# own: the game's record of your character was not found; outlining nothing"); return; }
+    g_own_ctx = ctx; g_own_field = field; g_own_on = true;
+}
+
+void unhook_cloth_owner() {
+    if (!g_co_on) return;
+    g_co_on = false;
+    MH_DisableHook(g_pdd_target); MH_DisableHook(g_cofill_target);
+    MH_RemoveHook(g_pdd_target); MH_RemoveHook(g_cofill_target);
+    for (int k = 0; k < 200 && g_co_inflight; ++k) Sleep(1);
+    g_pdd_target = g_cofill_target = nullptr;
+}
+
 bool is_mine(uint64_t key) {
     for (int i = 0; i < g_n_mine; ++i)
         if (g_mine[i].key == key) return true;
@@ -1539,6 +1881,10 @@ void after_draw(ID3D11DeviceContext* ctx, bool instanced, UINT count,
         bool roomy = false;   // piece with no transform, only copy on screen: wide clip
         bool sure = false;    // identified by its own position or as the only copy: no mask clip
         float grt_d = -1.0f; bool grt_skin = false;
+        // Drawn only on the game's word: the draw's model is in the lock's set, or the game
+        // named a set model as this cloth's owner. The mesh learning still runs, to vote for
+        // the body and to sample, but never draws on its own.
+        bool proven = false;
         if (nozw) {
             accept = false; want_sample = false;
             bool skinned = false;
@@ -1547,7 +1893,7 @@ void after_draw(ID3D11DeviceContext* ctx, bool instanced, UINT count,
                 g_cur_zw0 = true;
                 const int v = grt_note_draw(ctx, false, d, mk, count, true);
                 g_cur_zw0 = false;
-                if (v > 0) { accept = true; sure = true; }
+                if (v > 0) { accept = true; sure = true; proven = true; }
                 grt_d = d; grt_skin = true;
             }
             if (!accept) ++g_skipped_blend;
@@ -1671,22 +2017,26 @@ void after_draw(ID3D11DeviceContext* ctx, bool instanced, UINT count,
             // sits away from our body is not, whatever the cylinder said.
             const int v = grt_note_draw(ctx, accept, grt_d, mk, count, grt_skin);
             // Our body's draw: the cloth mesh drawn just before it is our cape.
-            if (v > 0 && g_grt_last_model == g_lk_model && g_cloth_last_ck) {
-                const long long gap = (long long)g_draws - g_cloth_last_draw;
-                if (gap >= 0 && gap <= kClothBodyGap) {
-                    cloth_seen(g_cloth_last_ck, true)->body_adj = g_hook_frames;
+            if (v > 0 && g_grt_last_model == g_lk_model) {
+                for (int i = 0; i < g_cloth_n_recent; ++i) {
+                    const long long gap = (long long)g_draws - g_cloth_recent[i].draw;
+                    if (gap < 0 || gap > kClothBodyGap) continue;
+                    // only meshes already measured: don't evict entries for unknown draws
+                    if (ClothSeen* ce = cloth_seen(g_cloth_recent[i].ck, false)) ce->body_adj = g_hook_frames;
                     if (gap > g_cloth_gap_max) g_cloth_gap_max = gap;
                 }
-                g_cloth_last_ck = 0;
+                g_cloth_n_recent = 0;
+                g_body_last_draw = g_draws;
             }
-            if (v > 0 && !accept) { accept = true; sure = true; }
-            else if (v > 0) sure = true;
-            else if (v < 0 && accept) accept = false;
+            if (v > 0) proven = true;
         }
         // Cloth (capes) carries neither a transform nor bones.
-        if (!accept && lock_mode && !nozw && !grt_skin) {
-            if (cloth_check(ctx, count, start, base) > 0) { accept = true; sure = true; }
+        if (!proven && g_grt_target && !nozw && !grt_skin) {
+            if (cloth_check(ctx, count, start, base) > 0) proven = true;
         }
+        if (accept && !proven) ++g_guess_only;
+        if (proven) { ++g_proven; sure = true; }
+        accept = proven;
         const bool mine = accept && ensure_mask(rtvs[0]);
         const bool sample = want_sample && g_sampling && g_n_samp < kMaxSample && g_ps_count &&
                             ensure_count_depth(rtvs[0]);
@@ -2291,12 +2641,15 @@ bool install(void* swapchain, const char* log_path) {
     log_line("# probe 3r hooks: map %d unmap %d update %d", g_orig_map ? 1 : 0,
              g_orig_unmap ? 1 : 0, g_orig_update ? 1 : 0);
     hook_grtrans();
+    hook_cloth_owner();
+    own_find();
     std::snprintf(g_summary, sizeof(g_summary), "probe 3: installed, waiting for MumbleLink");
     return true;
 }
 
 void shutdown() {
     const bool grt = g_grt_target != nullptr;
+    unhook_cloth_owner();
     unhook_grtrans();
     if (grt && !g_inline) MH_Uninitialize();
     if (g_inline) {
@@ -2491,9 +2844,17 @@ void set_frame(const core::Vec3& avatar, const core::CameraState& cam,
         if (++tick >= 300) { tick = 0;
             log_line("# 3r state: known %d, waiting %d, others %d, seen-before near %d, foreign %d, dropped %d, mounted %d, map %u, other-context draws %d, vtables %d, hook slots lost %d, inline %d, held %d, empty %d, no-link %d, near by world %d / by camera %d | %s",
                      g_n_lock, g_n_pend, g_ring, g_foreign_near, g_foreign.n, g_demoted, (int)g_mounted, g_map_id, g_other_draws, g_n_vt, g_rehooked, (int)g_inline, g_held_frames, g_empty_frames, g_skipped_frames, g_world_rel, g_cam_rel, g_summary);
-            log_line("# cloth: near and after our body %lld, near but not after it (refused) %lld, widest gap %lld draws",
-                     g_cloth_adj, g_cloth_noadj, g_cloth_gap_max);
-            g_cloth_adj = 0; g_cloth_noadj = 0; g_cloth_gap_max = 0;
+            log_line("# cloth: near and after our body %lld, near with nobody close %lld, near but not after it (refused) %lld (of those, body drawn just before %lld), widest gap %lld draws",
+                     g_cloth_adj, g_cloth_alone, g_cloth_noadj, g_cloth_body_before, g_cloth_gap_max);
+            log_line("# only you: %s (read in %lld us), body %u, models %d [%s] | drawn %lld (all by model), guesses refused %lld | cape: owner hooks %d, "
+                     "game fills %ld (fingerprinted %ld), read back ours %lld / someone else's %lld / unnamed %lld, "
+                     "mesh changed owner %lld, draws ours %lld / refused %lld / no owner yet %lld",
+                     own_state_str(), g_own_us, g_lk_model, g_lk_n, lk_set_str(), g_proven, g_guess_only, (int)g_co_on, (long)g_co_fills, (long)g_co_fills_model,
+                     g_co_ours, g_co_other, g_co_miss, g_co_flips, g_co_by_owner, g_co_refused, g_co_undecided);
+            g_proven = 0; g_guess_only = 0; g_co_undecided = 0;
+            InterlockedExchange(&g_co_fills, 0); InterlockedExchange(&g_co_fills_model, 0);
+            g_co_ours = 0; g_co_other = 0; g_co_miss = 0; g_co_flips = 0; g_co_by_owner = 0; g_co_refused = 0;
+            g_cloth_adj = 0; g_cloth_alone = 0; g_cloth_noadj = 0; g_cloth_body_before = 0; g_cloth_gap_max = 0;
             g_world_rel = 0; g_cam_rel = 0;
             g_other_draws = 0; g_held_frames = 0; g_empty_frames = 0; g_skipped_frames = 0; }
     }
@@ -2510,7 +2871,7 @@ void set_frame(const core::Vec3& avatar, const core::CameraState& cam,
     InterlockedIncrement(&g_present_seq);
     if (g_detail_armed) { g_detail_armed = false; g_detail = true; g_detail_rows = 0; ++g_detail_no; }
     g_draws = 0; g_replayed = 0; g_skipped_blend = 0; g_masked = 0;
-    g_cloth_last_ck = 0;
+    g_cloth_n_recent = 0; g_body_last_draw = -1000;
     if (g_ready && g_outline && g_samp_age < 0 && ++g_frame_no % kSampleEvery == 0) {
         g_sampling = true; g_n_samp = 0; g_count_cleared = false;
     }
